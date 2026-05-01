@@ -1,0 +1,52 @@
+eeg:
+  sampling_rate: 250
+  n_channels: 32
+  epoch_length: 30
+  overlap: 0.5
+  low_freq: 0.5
+  high_freq: 40.0
+  notch_freq: 50.0
+  rem_detection:
+    eog_threshold: 1.5
+    emg_threshold: 0.3
+    theta_band: [4.0, 8.0]
+    alpha_band: [8.0, 13.0]
+    beta_band: [13.0, 30.0]
+
+model:
+  eeg_encoder:
+    type: "CNNTransformer"
+    hidden_dim: 256
+    num_layers: 4
+    num_heads: 8
+    dropout: 0.1
+  diffusion:
+    timesteps: 1000
+    image_size: 256
+    channels: 3
+    beta_start: 0.0001
+    beta_end: 0.02
+    schedule: "linear"
+
+training:
+  batch_size: 16
+  learning_rate: 1e-4
+  epochs: 100
+  gradient_accumulation_steps: 4
+  mixed_precision: "fp16"
+  save_every: 10
+  eval_every: 5
+
+data:
+  dataset_path: "./data"
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  num_workers: 4
+  pin_memory: true
+
+inference:
+  device: "cuda"
+  output_dir: "./outputs"
+  fps: 24
+  duration: 10
