@@ -27,6 +27,42 @@ model:
     beta_start: 0.0001
     beta_end: 0.02
     schedule: "linear"
+  pretrained_bridge:
+    enabled: true
+    backbone: "clip-vit-base"
+    hidden_dim: 768
+    num_layers: 12
+    num_heads: 12
+    mlp_dim: 3072
+    patch_size: 50
+    output_dim: 512
+    dropout: 0.1
+    freeze_backbone: true
+    weights_path: null
+    rhythm_attention_layers: 3
+    context_length: 16
+    contrastive_weight: 0.1
+  lora:
+    enabled: true
+    rank: 8
+    alpha: 16
+    target_modules: ["qkv", "proj", "q_proj", "v_proj"]
+    dropout: 0.0
+  rendering:
+    freq_loss_weight: 0.1
+    detail_attention: true
+    temporal_coherence_weight: 0.05
+    motion_compensation: true
+    refinement_enabled: true
+    refiner_hidden_channels: 64
+    refiner_num_blocks: 4
+    advanced_optimization: true
+    enable_deblur: true
+    enable_denoise: true
+    enable_antiflicker: true
+    enable_lighting: true
+    enable_texture: true
+    optimization_loss_weight: 0.1
 
 training:
   batch_size: 16
@@ -36,6 +72,11 @@ training:
   mixed_precision: "fp16"
   save_every: 10
   eval_every: 5
+  gradient_checkpointing: true
+  qlora: false
+  qlora_bits: 8
+  dynamic_batch: false
+  max_grad_norm: 1.0
 
 data:
   dataset_path: "./data"

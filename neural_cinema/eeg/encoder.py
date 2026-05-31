@@ -3,6 +3,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple, Dict, Any
 from einops import rearrange, repeat
+import logging
+
+logger = logging.getLogger("NeuralCinema")
 
 
 class PositionalEncoding(nn.Module):
@@ -215,19 +218,19 @@ class EEGEncoder(nn.Module):
         config: Optional[Dict[str, Any]] = None
     ):
         super().__init__()
-        
+
         if config is None:
             config = {}
-        
+
         self.config = config
-        
+
         eeg_config = config.get("eeg", {})
         model_config = config.get("model", {}).get("eeg_encoder", {})
-        
+
         self.encoder = CNNTransformerEncoder(
             n_channels=eeg_config.get("n_channels", 32),
             n_timepoints=int(
-                eeg_config.get("sampling_rate", 250) * 
+                eeg_config.get("sampling_rate", 250) *
                 eeg_config.get("epoch_length", 30)
             ),
             hidden_dim=model_config.get("hidden_dim", 256),
@@ -236,27 +239,62 @@ class EEGEncoder(nn.Module):
             dropout=model_config.get("dropout", 0.1),
             latent_dim=512
         )
-        
+
         self.conditioning_projection = nn.Sequential(
             nn.Linear(512, 512),
             nn.SiLU(),
             nn.Linear(512, 512)
         )
-    
+
+        bridge_config = config.get("model", {}).get("pretrained_bridge", {})
+        self.use_semantic_bridge = bridge_config.get("enabled", False)
+        self.semantic_bridge = None
+
+        if self.use_semantic_bridge:
+            from .pretrained_bridge import EEGSemanticBridge
+            self.semantic_bridge = EEGSemanticBridge(config)
+            weights_path = bridge_config.get("weights_path", None)
+            loaded = self.semantic_bridge.load_pretrained_weights(weights_path)
+            if bridge_config.get("freeze_backbone", True):
+                self.semantic_bridge.finetune_mode()
+            logger.info(
+                f"EEG编码器: 已启用预训练语义桥接模块 "
+                f"(加载{loaded}个预训练参数)"
+            )
+
     def forward(
         self,
         eeg: torch.Tensor,
-        return_sequences: bool = False
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        return_sequences: bool = False,
+        return_context: bool = False
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         if return_sequences:
             latent, sequences = self.encoder(eeg, return_sequences=True)
             conditioning = self.conditioning_projection(latent)
-            return conditioning, sequences
         else:
             latent = self.encoder(eeg, return_sequences=False)
             conditioning = self.conditioning_projection(latent)
-            return conditioning, None
-    
+            sequences = None
+
+        context_tokens = None
+        if self.use_semantic_bridge and self.semantic_bridge is not None:
+            conditioning, context_tokens = self.semantic_bridge(
+                eeg, original_features=conditioning
+            )
+
+        if return_context:
+            return conditioning, sequences, context_tokens
+        return conditioning, sequences
+
+    def encode_for_generation(
+        self,
+        eeg: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        conditioning, _, context_tokens = self.forward(
+            eeg, return_sequences=False, return_context=True
+        )
+        return conditioning, context_tokens
+
     def encode_batch(
         self,
         eegs: torch.Tensor

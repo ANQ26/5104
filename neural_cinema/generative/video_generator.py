@@ -4,6 +4,9 @@ import torch.nn.functional as F
 from typing import Optional, Tuple, Dict, Any, List
 from einops import rearrange, repeat
 import math
+import logging
+
+logger = logging.getLogger("NeuralCinema")
 
 
 class TemporalSelfAttention(nn.Module):
@@ -373,10 +376,50 @@ class Upsample(nn.Module):
     def __init__(self, channels: int):
         super().__init__()
         self.conv = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(x, scale_factor=2, mode="nearest")
         return self.conv(x)
+
+
+class MotionCompensationModule(nn.Module):
+    def __init__(self, channels: int):
+        super().__init__()
+        self.flow_net = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(channels, channels // 2, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(channels // 2, 2, kernel_size=3, padding=1),
+            nn.Tanh()
+        )
+        self.blend_net = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(channels, channels, kernel_size=1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+        pair = torch.cat([current, previous], dim=1)
+        flow = self.flow_net(pair)
+        warped = self._warp(previous, flow)
+        blend_input = torch.cat([current, warped], dim=1)
+        blend_weight = self.blend_net(blend_input)
+        return current * blend_weight + warped * (1 - blend_weight)
+
+    def _warp(self, x: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        grid_y, grid_x = torch.meshgrid(
+            torch.linspace(-1, 1, H, device=x.device),
+            torch.linspace(-1, 1, W, device=x.device),
+            indexing="ij"
+        )
+        grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0).expand(B, -1, -1, -1)
+        flow_permuted = flow.permute(0, 2, 3, 1)
+        new_grid = grid + flow_permuted * 0.1
+        warped = F.grid_sample(x, new_grid, mode="bilinear", padding_mode="border", align_corners=True)
+        return warped
 
 
 class VideoGenerator(nn.Module):
@@ -385,31 +428,36 @@ class VideoGenerator(nn.Module):
         config: Optional[Dict[str, Any]] = None
     ):
         super().__init__()
-        
+
         if config is None:
             config = {}
-        
+
         self.config = config
-        
+
         inference_config = config.get("inference", {})
         diffusion_config = config.get("model", {}).get("diffusion", {})
-        
+        rendering_config = config.get("model", {}).get("rendering", {})
+
         self.image_size = diffusion_config.get("image_size", 256)
         self.channels = diffusion_config.get("channels", 3)
         self.fps = inference_config.get("fps", 24)
         self.num_frames = 16
-        
+
+        self.temporal_coherence_weight = rendering_config.get("temporal_coherence_weight", 0.05)
+        self.use_motion_compensation = rendering_config.get("motion_compensation", False)
+
         self.scheduler = DiffusionScheduler(
             timesteps=diffusion_config.get("timesteps", 1000),
             beta_start=diffusion_config.get("beta_start", 0.0001),
             beta_end=diffusion_config.get("beta_end", 0.02),
             schedule=diffusion_config.get("schedule", "linear")
         )
-        
+
+        model_channels = 128
         self.unet = TemporalUNet(
             in_channels=self.channels,
             out_channels=self.channels,
-            model_channels=128,
+            model_channels=model_channels,
             num_res_blocks=2,
             attention_resolutions=(16, 8),
             channel_mult=(1, 2, 4, 8),
@@ -418,6 +466,17 @@ class VideoGenerator(nn.Module):
             with_conditioning=True,
             conditioning_dim=512
         )
+
+        if self.use_motion_compensation:
+            self.motion_comp = MotionCompensationModule(self.channels)
+            logger.info("VideoGenerator: 已启用运动补偿模块")
+        else:
+            self.motion_comp = None
+
+        if self.temporal_coherence_weight > 0:
+            logger.info(
+                f"VideoGenerator: 已启用时序一致性损失 (权重={self.temporal_coherence_weight})"
+            )
     
     def get_loss(
         self,
@@ -426,24 +485,42 @@ class VideoGenerator(nn.Module):
         noise: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         batch_size, num_frames, c, h, w = video_frames.shape
-        
+
         x_start = rearrange(video_frames, "b t c h w -> (b t) c h w")
-        
+
         if noise is None:
             noise = torch.randn_like(x_start)
-        
+
         timesteps = torch.randint(
             0, self.scheduler.timesteps, (batch_size,), device=x_start.device
         )
         timesteps = repeat(timesteps, "b -> (b t)", t=num_frames)
-        
+
         x_noisy, noise = self.scheduler.add_noise(x_start, noise, timesteps)
-        
+
         model_output = self.unet(x_noisy, timesteps, conditioning)
-        
-        loss = F.mse_loss(model_output, noise)
-        
+
+        mse_loss = F.mse_loss(model_output, noise)
+
+        loss = mse_loss
+
+        if self.temporal_coherence_weight > 0:
+            pred_frames = rearrange(model_output, "(b t) c h w -> b t c h w", t=num_frames)
+            temporal_loss = self._temporal_coherence_loss(pred_frames)
+            loss = loss + self.temporal_coherence_weight * temporal_loss
+
         return loss
+
+    def _temporal_coherence_loss(self, frames: torch.Tensor) -> torch.Tensor:
+        frame_diffs = frames[:, 1:] - frames[:, :-1]
+        smoothness_loss = torch.mean(torch.abs(frame_diffs))
+
+        if frames.shape[1] >= 3:
+            second_order_diff = frames[:, 2:] - 2 * frames[:, 1:-1] + frames[:, :-2]
+            acceleration_loss = torch.mean(torch.abs(second_order_diff))
+            return smoothness_loss + 0.5 * acceleration_loss
+
+        return smoothness_loss
     
     @torch.no_grad()
     def generate_video(
@@ -455,12 +532,12 @@ class VideoGenerator(nn.Module):
     ) -> torch.Tensor:
         if num_frames is None:
             num_frames = self.num_frames
-        
+
         if device is None:
             device = conditioning.device
-        
+
         self.scheduler.to(device)
-        
+
         batch_size = conditioning.shape[0]
         image_shape = (
             batch_size * num_frames,
@@ -468,21 +545,36 @@ class VideoGenerator(nn.Module):
             self.image_size,
             self.image_size
         )
-        
+
         img = torch.randn(image_shape, device=device, generator=generator)
-        
+
         for i in reversed(range(0, self.scheduler.timesteps)):
             timesteps = torch.full(
                 (batch_size * num_frames,), i, device=device, dtype=torch.long
             )
-            
+
             model_output = self.unet(img, timesteps, conditioning)
-            
+
             img = self.scheduler.step(model_output, i, img, predict_epsilon=True, generator=generator)
-        
+
         video = rearrange(img, "(b t) c h w -> b t c h w", t=num_frames)
-        
+
+        if self.motion_comp is not None:
+            video = self._apply_motion_compensation(video)
+
         return video
+
+    def _apply_motion_compensation(self, video: torch.Tensor) -> torch.Tensor:
+        B, T, C, H, W = video.shape
+        compensated = [video[:, 0]]
+
+        for t in range(1, T):
+            current = video[:, t]
+            previous = compensated[-1]
+            refined = self.motion_comp(current, previous)
+            compensated.append(refined)
+
+        return torch.stack(compensated, dim=1)
     
     @torch.no_grad()
     def generate_long_video(

@@ -1,13 +1,14 @@
 import argparse
 import logging
 import os
+import shutil
 import sys
 import time
 import traceback
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -163,6 +164,287 @@ def load_configuration(config_path: str) -> Dict[str, Any]:
         raise ValueError(f"配置文件格式错误: {e}")
 
 
+def validate_config(config: Dict[str, Any]) -> List[str]:
+    errors = []
+
+    required_sections = ["eeg", "model", "training", "data", "inference"]
+    for section in required_sections:
+        if section not in config:
+            errors.append(f"缺少必需配置节: '{section}'")
+
+    if "eeg" in config:
+        eeg = config["eeg"]
+        eeg_fields = {
+            "sampling_rate": (int, float),
+            "n_channels": (int,),
+            "epoch_length": (int, float),
+        }
+        for field, types in eeg_fields.items():
+            if field not in eeg:
+                errors.append(f"eeg 节缺少字段: '{field}'")
+            elif not isinstance(eeg[field], types):
+                errors.append(f"eeg.{field} 类型错误，期望数值类型")
+            elif eeg[field] <= 0:
+                errors.append(f"eeg.{field} 必须为正数，当前值: {eeg[field]}")
+
+    if "model" in config:
+        model = config["model"]
+        if "eeg_encoder" not in model:
+            errors.append("model 节缺少 'eeg_encoder' 配置")
+        else:
+            encoder = model["eeg_encoder"]
+            for field in ["hidden_dim", "num_layers", "num_heads"]:
+                if field in encoder and (not isinstance(encoder[field], int) or encoder[field] <= 0):
+                    errors.append(f"model.eeg_encoder.{field} 必须为正整数")
+        if "diffusion" not in model:
+            errors.append("model 节缺少 'diffusion' 配置")
+        else:
+            diffusion = model["diffusion"]
+            if "timesteps" in diffusion and (not isinstance(diffusion["timesteps"], int) or diffusion["timesteps"] <= 0):
+                errors.append("model.diffusion.timesteps 必须为正整数")
+            if "image_size" in diffusion and (not isinstance(diffusion["image_size"], int) or diffusion["image_size"] <= 0):
+                errors.append("model.diffusion.image_size 必须为正整数")
+
+    if "training" in config:
+        training = config["training"]
+        if "batch_size" in training and (not isinstance(training["batch_size"], int) or training["batch_size"] <= 0):
+            errors.append("training.batch_size 必须为正整数")
+        if "learning_rate" in training and (not isinstance(training["learning_rate"], (int, float)) or training["learning_rate"] <= 0):
+            errors.append("training.learning_rate 必须为正数")
+        if "epochs" in training and (not isinstance(training["epochs"], int) or training["epochs"] <= 0):
+            errors.append("training.epochs 必须为正整数")
+
+    if "inference" in config:
+        inference = config["inference"]
+        if "output_dir" not in inference:
+            errors.append("inference 节缺少 'output_dir' 字段")
+
+    return errors
+
+
+def run_config_check(config_path: str) -> Tuple[bool, Dict[str, Any]]:
+    logger.info("正在检查配置文件...")
+
+    config_file = Path(config_path)
+    if not config_file.exists():
+        logger.error(f"配置文件不存在: {config_path}")
+        return False, {}
+
+    if not config_file.suffix in (".yaml", ".yml"):
+        logger.error(f"配置文件格式不支持: {config_file.suffix}，请使用 .yaml 或 .yml")
+        return False, {}
+
+    try:
+        with open(config_file, "r", encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        logger.error(f"配置文件YAML格式错误: {e}")
+        return False, {}
+
+    if config is None:
+        logger.error("配置文件为空")
+        return False, {}
+
+    errors = validate_config(config)
+
+    if errors:
+        logger.error(f"配置检查发现 {len(errors)} 个问题:")
+        for i, err in enumerate(errors, 1):
+            logger.error(f"  [{i}] {err}")
+        return False, config
+
+    logger.info("配置文件检查通过 ✓")
+    return True, config
+
+
+ALLOWED_CLEAN_EXTENSIONS = {
+    "images": {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".gif", ".webp"},
+    "videos": {".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv"},
+    "logs": {".log"},
+}
+
+PROTECTED_FILE_PATTERNS = {
+    "config.yaml", "config.yml", "requirements.txt",
+    "README.md", "LICENSE", ".gitignore", "main.py",
+}
+
+PROTECTED_EXTENSIONS = {
+    ".py", ".yaml", ".yml", ".toml", ".cfg", ".ini",
+    ".md", ".rst", ".txt", ".sh", ".bat",
+}
+
+PROTECTED_DIRECTORIES = {
+    "neural_cinema", ".git", "__pycache__", "data",
+    ".venv", "venv", "env", "node_modules",
+}
+
+
+def is_safe_output_directory(output_dir: Path) -> Tuple[bool, str]:
+    resolved = output_dir.resolve()
+    project = project_root.resolve()
+
+    if resolved == project:
+        return False, "输出目录不能是项目根目录"
+
+    for protected in PROTECTED_DIRECTORIES:
+        protected_path = (project / protected).resolve()
+        if resolved == protected_path or str(resolved).startswith(str(protected_path) + os.sep):
+            return False, f"输出目录不能是受保护目录: {protected}"
+
+    return True, ""
+
+
+def is_protected_file(file_path: Path) -> bool:
+    name = file_path.name
+    suffix = file_path.suffix.lower()
+
+    if name in PROTECTED_FILE_PATTERNS:
+        return True
+
+    if suffix in PROTECTED_EXTENSIONS:
+        return True
+
+    if name.startswith(".") and suffix not in {".log"}:
+        return True
+
+    if "checkpoint" in name and suffix == ".pt":
+        return True
+
+    return False
+
+
+def clean_output_directory(
+    output_dir: str,
+    file_types: Optional[List[str]] = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> Dict[str, Any]:
+    output_path = Path(output_dir)
+
+    result = {
+        "deleted": {"images": 0, "videos": 0, "logs": 0},
+        "skipped": {"protected": 0, "unrecognized": 0},
+        "errors": [],
+    }
+
+    if not output_path.exists():
+        logger.info(f"输出目录不存在，无需清理: {output_dir}")
+        return result
+
+    if not output_path.is_dir():
+        result["errors"].append(f"路径不是目录: {output_dir}")
+        logger.error(f"路径不是目录: {output_dir}")
+        return result
+
+    safe, reason = is_safe_output_directory(output_path)
+    if not safe:
+        result["errors"].append(reason)
+        logger.error(f"安全检查未通过: {reason}")
+        return result
+
+    if file_types is None:
+        file_types = ["images", "videos", "logs"]
+
+    target_exts = set()
+    for ft in file_types:
+        target_exts.update(ALLOWED_CLEAN_EXTENSIONS.get(ft, set()))
+
+    try:
+        all_files = list(output_path.rglob("*"))
+    except PermissionError as e:
+        result["errors"].append(f"无权限遍历目录: {e}")
+        logger.error(f"无权限遍历目录: {e}")
+        return result
+
+    files_to_delete = []
+    for f in all_files:
+        if not f.is_file():
+            continue
+
+        suffix = f.suffix.lower()
+
+        if is_protected_file(f):
+            result["skipped"]["protected"] += 1
+            logger.debug(f"跳过受保护文件: {f.name}")
+            continue
+
+        if suffix not in target_exts:
+            result["skipped"]["unrecognized"] += 1
+            continue
+
+        category = None
+        for ft in file_types:
+            if suffix in ALLOWED_CLEAN_EXTENSIONS.get(ft, set()):
+                category = ft
+                break
+
+        if category:
+            files_to_delete.append((f, category))
+
+    frame_dirs_to_delete = []
+    if "videos" in file_types:
+        try:
+            for d in output_path.glob("*_frames"):
+                if d.is_dir():
+                    frame_dirs_to_delete.append(d)
+        except PermissionError:
+            result["errors"].append("无权限扫描帧目录")
+
+    if not dry_run and not force and (files_to_delete or frame_dirs_to_delete):
+        total_count = len(files_to_delete)
+        for d in frame_dirs_to_delete:
+            try:
+                total_count += len(list(d.iterdir()))
+            except PermissionError:
+                pass
+
+        logger.warning(f"即将删除 {total_count} 个文件，目录: {output_path}")
+        try:
+            confirm = input("确认删除? (输入 yes 确认，其他取消): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            confirm = ""
+
+        if confirm not in ("yes", "y"):
+            logger.info("用户取消操作，未删除任何文件")
+            return result
+
+    for f, category in files_to_delete:
+        if dry_run:
+            result["deleted"][category] += 1
+            continue
+        try:
+            f.unlink()
+            result["deleted"][category] += 1
+        except PermissionError:
+            result["errors"].append(f"无权限删除: {f}")
+            logger.warning(f"无权限删除文件: {f}")
+        except OSError as e:
+            result["errors"].append(f"删除失败 {f}: {e}")
+            logger.warning(f"删除文件失败: {f} - {e}")
+
+    if "videos" in file_types:
+        for d in frame_dirs_to_delete:
+            try:
+                frame_count = len(list(d.iterdir()))
+            except PermissionError:
+                frame_count = 0
+
+            if dry_run:
+                result["deleted"]["videos"] += frame_count
+                continue
+            try:
+                shutil.rmtree(d)
+                result["deleted"]["videos"] += frame_count
+            except PermissionError:
+                result["errors"].append(f"无权限删除帧目录: {d}")
+                logger.warning(f"无权限删除帧目录: {d}")
+            except OSError as e:
+                result["errors"].append(f"删除帧目录失败 {d}: {e}")
+                logger.warning(f"删除帧目录失败: {d} - {e}")
+
+    return result
+
+
 def get_eeg_config(config: Dict[str, Any]) -> Dict[str, Any]:
     eeg_config = config.get("eeg", {})
     return {
@@ -180,7 +462,10 @@ def get_model_config(config: Dict[str, Any]) -> Dict[str, Any]:
     model_config = config.get("model", {})
     eeg_encoder = model_config.get("eeg_encoder", {})
     diffusion = model_config.get("diffusion", {})
-    
+    pretrained_bridge = model_config.get("pretrained_bridge", {})
+    lora = model_config.get("lora", {})
+    rendering = model_config.get("rendering", {})
+
     return {
         "eeg_encoder": {
             "hidden_dim": eeg_encoder.get("hidden_dim", 256),
@@ -195,6 +480,39 @@ def get_model_config(config: Dict[str, Any]) -> Dict[str, Any]:
             "beta_start": diffusion.get("beta_start", 0.0001),
             "beta_end": diffusion.get("beta_end", 0.02),
             "schedule": diffusion.get("schedule", "linear"),
+        },
+        "pretrained_bridge": {
+            "enabled": pretrained_bridge.get("enabled", False),
+            "backbone": pretrained_bridge.get("backbone", "clip-vit-base"),
+            "hidden_dim": pretrained_bridge.get("hidden_dim", 768),
+            "num_layers": pretrained_bridge.get("num_layers", 12),
+            "num_heads": pretrained_bridge.get("num_heads", 12),
+            "mlp_dim": pretrained_bridge.get("mlp_dim", 3072),
+            "patch_size": pretrained_bridge.get("patch_size", 50),
+            "freeze_backbone": pretrained_bridge.get("freeze_backbone", True),
+        },
+        "lora": {
+            "enabled": lora.get("enabled", False),
+            "rank": lora.get("rank", 8),
+            "alpha": lora.get("alpha", 16),
+            "target_modules": lora.get("target_modules", ["qkv", "proj", "q_proj", "v_proj"]),
+            "dropout": lora.get("dropout", 0.0),
+        },
+        "rendering": {
+            "freq_loss_weight": rendering.get("freq_loss_weight", 0.1),
+            "detail_attention": rendering.get("detail_attention", False),
+            "temporal_coherence_weight": rendering.get("temporal_coherence_weight", 0.05),
+            "motion_compensation": rendering.get("motion_compensation", False),
+            "advanced_optimization": rendering.get("advanced_optimization", False),
+            "refinement_enabled": rendering.get("refinement_enabled", True),
+            "refiner_hidden_channels": rendering.get("refiner_hidden_channels", 64),
+            "refiner_num_blocks": rendering.get("refiner_num_blocks", 4),
+            "enable_deblur": rendering.get("enable_deblur", True),
+            "enable_denoise": rendering.get("enable_denoise", True),
+            "enable_antiflicker": rendering.get("enable_antiflicker", True),
+            "enable_lighting": rendering.get("enable_lighting", True),
+            "enable_texture": rendering.get("enable_texture", True),
+            "optimization_loss_weight": rendering.get("optimization_loss_weight", 0.1),
         }
     }
 
@@ -332,19 +650,47 @@ def format_duration(seconds: float) -> str:
 def create_models(config: Dict[str, Any]) -> Tuple[Any, Any]:
     from neural_cinema.eeg import EEGEncoder
     from neural_cinema.generative import DreamDiffuser
-    
+
     print_section("初始化模型")
-    
+
+    model_config = config.get("model", {})
+    bridge_config = model_config.get("pretrained_bridge", {})
+    lora_config = model_config.get("lora", {})
+    rendering_config = model_config.get("rendering", {})
+
     eeg_encoder = EEGEncoder(config)
     diffusion_model = DreamDiffuser(config)
-    
+
     eeg_params = sum(p.numel() for p in eeg_encoder.parameters())
     diffusion_params = sum(p.numel() for p in diffusion_model.parameters())
-    
+
     logger.info(f"EEG编码器参数数量: {eeg_params:,}")
     logger.info(f"扩散模型参数数量: {diffusion_params:,}")
     logger.info(f"总参数数量: {(eeg_params + diffusion_params):,}")
-    
+
+    if bridge_config.get("enabled", False):
+        logger.info(f"  [已启用] 预训练语义桥接 (backbone={bridge_config.get('backbone', 'clip-vit-base')})")
+    if lora_config.get("enabled", False):
+        logger.info(f"  [已启用] LoRA微调 (rank={lora_config.get('rank', 8)}, alpha={lora_config.get('alpha', 16)})")
+    if rendering_config.get("detail_attention", False):
+        logger.info("  [已启用] 细节增强注意力")
+    if rendering_config.get("freq_loss_weight", 0) > 0:
+        logger.info(f"  [已启用] 频率感知损失 (权重={rendering_config.get('freq_loss_weight')})")
+    if rendering_config.get("advanced_optimization", False):
+        logger.info("  [已启用] 高级渲染优化器")
+        if rendering_config.get("enable_deblur", True):
+            logger.info("    - 自适应去模糊")
+        if rendering_config.get("enable_denoise", True):
+            logger.info("    - 小波去噪 + 非局部均值去噪")
+        if rendering_config.get("enable_antiflicker", True):
+            logger.info("    - 时序防闪烁")
+        if rendering_config.get("enable_lighting", True):
+            logger.info("    - 光照归一化 + 阴影高光恢复")
+        if rendering_config.get("enable_texture", True):
+            logger.info("    - 多尺度纹理增强")
+        if rendering_config.get("optimization_loss_weight", 0) > 0:
+            logger.info(f"    - 优化损失 (权重={rendering_config.get('optimization_loss_weight')})")
+
     return eeg_encoder, diffusion_model
 
 
@@ -388,10 +734,13 @@ def create_data_module(
 @handle_exceptions
 def train_command(args):
     print_banner("神经电影机 - 训练模式")
-    
+
     start_time = time.time()
-    
-    config = load_configuration(args.config)
+
+    valid, config = run_config_check(args.config)
+    if not valid:
+        logger.error("配置文件检查未通过，请修复后重试")
+        sys.exit(1)
     
     args.device = validate_device(args.device)
     args.samples = validate_positive_int(args.samples, "样本数", min_value=1, max_value=100000)
@@ -448,10 +797,13 @@ def train_command(args):
 @handle_exceptions
 def infer_command(args):
     print_banner("神经电影机 - 推理模式")
-    
+
     start_time = time.time()
-    
-    config = load_configuration(args.config)
+
+    valid, config = run_config_check(args.config)
+    if not valid:
+        logger.error("配置文件检查未通过，请修复后重试")
+        sys.exit(1)
     
     args.device = validate_device(args.device)
     args.frames = validate_positive_int(args.frames, "视频帧数", min_value=1, max_value=1000)
@@ -466,12 +818,19 @@ def infer_command(args):
     eeg_encoder, diffusion_model = create_models(config)
     
     print_section("初始化推理引擎")
-    
+
     from neural_cinema.inference import InferenceEngine
-    
+
     inference_engine = InferenceEngine(config, device=args.device)
     inference_engine.load_models(eeg_encoder, diffusion_model)
-    
+
+    if inference_engine.rendering_optimizer is not None:
+        logger.info("  [已加载] 高级渲染优化器 (去模糊/去噪/光影/纹理/防闪烁)")
+    if inference_engine.refiner is not None:
+        logger.info("  [已加载] 梦境精炼器 (图像精炼+时序精炼)")
+    if hasattr(eeg_encoder, 'semantic_bridge') and eeg_encoder.semantic_bridge is not None:
+        logger.info("  [已加载] 预训练语义桥接 (Transformer 大模型特征提取)")
+
     if args.checkpoint:
         logger.info(f"加载检查点: {args.checkpoint}")
         inference_engine._load_checkpoint(args.checkpoint)
@@ -522,10 +881,14 @@ def infer_command(args):
 @handle_exceptions
 def process_command(args):
     print_banner("神经电影机 - EEG处理模式")
-    
+
     start_time = time.time()
-    
-    config = load_configuration(args.config)
+
+    valid, config = run_config_check(args.config)
+    if not valid:
+        logger.error("配置文件检查未通过，请修复后重试")
+        sys.exit(1)
+
     eeg_config = get_eeg_config(config)
     
     print_section("初始化EEG处理器")
@@ -624,6 +987,89 @@ def process_command(args):
     logger.info("=" * 60)
 
 
+@handle_exceptions
+def clean_command(args):
+    print_banner("神经电影机 - 清理输出目录")
+
+    valid, config = run_config_check(args.config)
+    if not valid:
+        logger.error("配置文件检查未通过，请修复配置后再执行清理")
+        sys.exit(1)
+
+    output_dir = args.output_dir or config.get("inference", {}).get("output_dir", "./outputs")
+
+    file_types = []
+    if args.images:
+        file_types.append("images")
+    if args.videos:
+        file_types.append("videos")
+    if args.logs:
+        file_types.append("logs")
+    if not file_types:
+        file_types = ["images", "videos", "logs"]
+
+    logger.info(f"目标目录: {Path(output_dir).resolve()}")
+    logger.info(f"清理类型: {', '.join(file_types)}")
+    logger.info(f"安全保护: 自动跳过代码文件、配置文件、检查点文件")
+
+    if args.dry_run:
+        logger.info("[预览模式] 不会实际删除文件")
+
+    result = clean_output_directory(
+        output_dir,
+        file_types=file_types,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+
+    deleted = result["deleted"]
+    skipped = result["skipped"]
+    errors = result["errors"]
+    total_deleted = sum(deleted.values())
+    total_skipped = sum(skipped.values())
+
+    logger.info("")
+    logger.info("=" * 60)
+    if args.dry_run:
+        logger.info("预览结果 (未实际删除):")
+    else:
+        logger.info("清理完成:")
+    logger.info(f"  已删除图片: {deleted['images']} 个")
+    logger.info(f"  已删除视频: {deleted['videos']} 个")
+    logger.info(f"  已删除日志: {deleted['logs']} 个")
+    logger.info(f"  删除总计: {total_deleted} 个")
+    if total_skipped > 0:
+        logger.info(f"  安全跳过: {skipped['protected']} 个受保护文件, "
+                    f"{skipped['unrecognized']} 个非目标文件")
+    if errors:
+        logger.warning(f"  操作异常: {len(errors)} 个")
+        for err in errors:
+            logger.warning(f"    - {err}")
+    logger.info("=" * 60)
+
+
+@handle_exceptions
+def check_command(args):
+    print_banner("神经电影机 - 配置检查")
+
+    valid, config = run_config_check(args.config)
+
+    if valid:
+        logger.info("")
+        logger.info("配置概要:")
+        eeg = config.get("eeg", {})
+        logger.info(f"  EEG: {eeg.get('n_channels', '?')} 通道, {eeg.get('sampling_rate', '?')} Hz")
+        model = config.get("model", {})
+        encoder = model.get("eeg_encoder", {})
+        diffusion = model.get("diffusion", {})
+        logger.info(f"  编码器: {encoder.get('hidden_dim', '?')}d, {encoder.get('num_layers', '?')} 层")
+        logger.info(f"  扩散模型: {diffusion.get('timesteps', '?')} 步, {diffusion.get('image_size', '?')}px")
+        training = config.get("training", {})
+        logger.info(f"  训练: {training.get('epochs', '?')} 轮, batch={training.get('batch_size', '?')}, lr={training.get('learning_rate', '?')}")
+    else:
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="神经电影机 - 梦境可视化系统",
@@ -634,14 +1080,24 @@ def main():
   python main.py train --samples 1000 --epochs 50
   python main.py train --use-synthetic False --data-path ./data/eeg_data.npz
   python main.py train --resume ./outputs/checkpoint_best.pt
-  
+
   # 推理模式
   python main.py infer --checkpoint ./outputs/checkpoint_best.pt
   python main.py infer --video --frames 32 --eeg-file ./data/my_eeg.npz
-  
+
   # EEG处理模式
   python main.py process
   python main.py process --eeg-file ./data/eeg_data.npz
+
+  # 清理输出目录
+  python main.py clean
+  python main.py clean --images --videos
+  python main.py clean --dry-run
+  python main.py clean --force
+
+  # 检查配置文件
+  python main.py check
+  python main.py check --config custom_config.yaml
         """
     )
     
@@ -748,7 +1204,36 @@ def main():
         default=None,
         help="外部EEG数据文件路径 (支持 .npz, .npy, .csv)"
     )
-    
+
+    clean_parser = subparsers.add_parser("clean", help="清理输出目录")
+    clean_parser.add_argument(
+        "--images",
+        action="store_true",
+        help="清理图片文件 (.png, .jpg, .bmp 等)"
+    )
+    clean_parser.add_argument(
+        "--videos",
+        action="store_true",
+        help="清理视频文件 (.mp4, .avi 等)"
+    )
+    clean_parser.add_argument(
+        "--logs",
+        action="store_true",
+        help="清理日志文件 (.log)"
+    )
+    clean_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="预览模式，只显示将被删除的文件数量，不实际删除"
+    )
+    clean_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="跳过二次确认，直接执行清理"
+    )
+
+    subparsers.add_parser("check", help="检查配置文件")
+
     args = parser.parse_args()
     
     setup_logging(log_level=args.log_level, log_file=args.log_file)
@@ -763,6 +1248,10 @@ def main():
         infer_command(args)
     elif args.mode == "process":
         process_command(args)
+    elif args.mode == "clean":
+        clean_command(args)
+    elif args.mode == "check":
+        check_command(args)
 
 
 if __name__ == "__main__":
